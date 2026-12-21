@@ -231,6 +231,41 @@ class MessageBufferTest extends TestCase
         $this->assertEquals([Frame::CLOSE_TOO_BIG], array_merge(unpack('n*', substr($controlFrame->getPayload(), 0, 2))));
     }
 
+    public function testServerNoContextTakeoverKeepsTheClientsContext(): void {
+        if (!PermessageDeflateOptions::permessageDeflateSupported()) {
+            $this->markTestSkipped('permessage-deflate is not supported');
+        }
+
+        $messages = [];
+
+        $messageBuffer = new MessageBuffer(
+            new CloseFrameChecker(),
+            static function (Message $message) use (&$messages): void {
+                $messages[] = $message->getPayload();
+            },
+            function (Frame $frame): void {
+                $this->fail('Unexpected control frame');
+            },
+            true,
+            null,
+            null,
+            null,
+            static function (): void {},
+            PermessageDeflateOptions::createEnabled()->withServerNoContextTakeover()
+        );
+
+        // The client keeps its context, so its second message refers back to the first
+        $deflator = deflate_init(ZLIB_ENCODING_RAW);
+        foreach (['Hello context', 'Hello context'] as $text) {
+            $frame = new Frame(substr(deflate_add($deflator, $text, ZLIB_SYNC_FLUSH), 0, -4), true, Frame::OP_TEXT);
+            $frame->setRsv1();
+            $frame->maskPayload();
+            $messageBuffer->onData($frame->getContents());
+        }
+
+        $this->assertEquals(['Hello context', 'Hello context'], $messages);
+    }
+
     public function testSecondFrameLengthPushesPastMaxMessagePayload(): void {
         $frame = new Frame(str_repeat('a', 200), false, Frame::OP_TEXT);
         $firstFrameRaw = $frame->getContents();

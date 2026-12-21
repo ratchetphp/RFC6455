@@ -252,7 +252,7 @@ class MessageBuffer {
             $this->messageBuffer = null;
             $this->compressedMessage = false;
 
-            if ($this->permessageDeflateOptions->getServerNoContextTakeover()) {
+            if ($this->getInflateNoContextTakeover()) {
                 $this->inflator = null;
             }
         }
