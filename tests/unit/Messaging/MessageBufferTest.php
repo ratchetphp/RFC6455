@@ -2,6 +2,7 @@
 
 namespace Ratchet\RFC6455\Test\Unit\Messaging;
 
+use Ratchet\RFC6455\Handshake\PermessageDeflateOptions;
 use Ratchet\RFC6455\Messaging\CloseFrameChecker;
 use Ratchet\RFC6455\Messaging\Frame;
 use Ratchet\RFC6455\Messaging\Message;
@@ -191,6 +192,78 @@ class MessageBufferTest extends TestCase
         $this->assertInstanceOf(Frame::class, $controlFrame);
         $this->assertEquals(Frame::OP_CLOSE, $controlFrame->getOpcode());
         $this->assertEquals([Frame::CLOSE_TOO_BIG], array_merge(unpack('n*', substr($controlFrame->getPayload(), 0, 2))));
+    }
+
+    public function testCompressedMessageInflatingPastMaxMessagePayload(): void {
+        if (!PermessageDeflateOptions::permessageDeflateSupported()) {
+            $this->markTestSkipped('permessage-deflate is not supported');
+        }
+
+        $deflator = deflate_init(ZLIB_ENCODING_RAW);
+        $frame = new Frame(substr(deflate_add($deflator, str_repeat('a', 10 * 1024 * 1024), ZLIB_SYNC_FLUSH), 0, -4), true, Frame::OP_TEXT);
+        $frame->setRsv1();
+
+        /** @var Frame $controlFrame */
+        $controlFrame = null;
+        $messageCount = 0;
+
+        $messageBuffer = new MessageBuffer(
+            new CloseFrameChecker(),
+            static function (Message $message) use (&$messageCount): void {
+                $messageCount++;
+            },
+            function (Frame $frame) use (&$controlFrame): void {
+                $this->assertNull($controlFrame);
+                $controlFrame = $frame;
+            },
+            false,
+            null,
+            1024 * 1024,
+            0,
+            static function (): void {},
+            PermessageDeflateOptions::createEnabled()
+        );
+
+        $messageBuffer->onData($frame->getContents());
+
+        $this->assertEquals(0, $messageCount);
+        $this->assertInstanceOf(Frame::class, $controlFrame);
+        $this->assertEquals([Frame::CLOSE_TOO_BIG], array_merge(unpack('n*', substr($controlFrame->getPayload(), 0, 2))));
+    }
+
+    public function testServerNoContextTakeoverKeepsTheClientsContext(): void {
+        if (!PermessageDeflateOptions::permessageDeflateSupported()) {
+            $this->markTestSkipped('permessage-deflate is not supported');
+        }
+
+        $messages = [];
+
+        $messageBuffer = new MessageBuffer(
+            new CloseFrameChecker(),
+            static function (Message $message) use (&$messages): void {
+                $messages[] = $message->getPayload();
+            },
+            function (Frame $frame): void {
+                $this->fail('Unexpected control frame');
+            },
+            true,
+            null,
+            null,
+            null,
+            static function (): void {},
+            PermessageDeflateOptions::createEnabled()->withServerNoContextTakeover()
+        );
+
+        // The client keeps its context, so its second message refers back to the first
+        $deflator = deflate_init(ZLIB_ENCODING_RAW);
+        foreach (['Hello context', 'Hello context'] as $text) {
+            $frame = new Frame(substr(deflate_add($deflator, $text, ZLIB_SYNC_FLUSH), 0, -4), true, Frame::OP_TEXT);
+            $frame->setRsv1();
+            $frame->maskPayload();
+            $messageBuffer->onData($frame->getContents());
+        }
+
+        $this->assertEquals(['Hello context', 'Hello context'], $messages);
     }
 
     public function testSecondFrameLengthPushesPastMaxMessagePayload(): void {
