@@ -4,6 +4,11 @@ namespace Ratchet\RFC6455\Messaging;
 use Ratchet\RFC6455\Handshake\PermessageDeflateOptions;
 
 class MessageBuffer {
+    /**
+     * Compressed input fed to the inflator at a time, which bounds what one call can inflate to
+     */
+    private const INFLATE_SLICE = 8192;
+
     private CloseFrameChecker $closeFrameChecker;
 
     /**
@@ -214,6 +219,17 @@ class MessageBuffer {
             }
             if ($this->compressedMessage) {
                 $this->frameBuffer = $this->inflateFrame($this->frameBuffer);
+
+                if (Frame::OP_CLOSE === $this->frameBuffer->getOpcode()) {
+                    $onControl($this->frameBuffer, $this);
+
+                    $this->frameBuffer = null;
+                    $this->messageBuffer = null;
+                    $this->compressedMessage = false;
+                    $this->inflator = null;
+
+                    return;
+                }
             }
 
             $this->messageBuffer->addFrame($this->frameBuffer);
@@ -420,7 +436,10 @@ class MessageBuffer {
         return $this->checkForMask ? $this->permessageDeflateOptions->getClientMaxWindowBits() : $this->permessageDeflateOptions->getServerMaxWindowBits();
     }
 
-    private function inflateFrame(FrameInterface $frame): Frame {
+    /**
+     * @return FrameInterface The inflated frame, or a close frame if the payload is invalid or inflates past the message limit
+     */
+    private function inflateFrame(FrameInterface $frame): FrameInterface {
         if ($this->inflator === null) {
             $this->inflator = inflate_init(
                 ZLIB_ENCODING_RAW,
@@ -433,18 +452,34 @@ class MessageBuffer {
             );
         }
 
-        $terminator = '';
+        $input = $frame->getPayload();
         if ($frame->isFinal()) {
-            $terminator = "\x00\x00\xff\xff";
+            $input .= "\x00\x00\xff\xff";
         }
+
+        $limit = $this->maxMessagePayloadSize > 0
+            ? $this->maxMessagePayloadSize - $this->messageBuffer->getPayloadLength()
+            : PHP_INT_MAX;
 
         gc_collect_cycles(); // memory runs away if we don't collect ??
 
-        return new Frame(
-            inflate_add($this->inflator, $frame->getPayload() . $terminator),
-            $frame->isFinal(),
-            $frame->getOpcode()
-        );
+        $payload = '';
+        for ($offset = 0; $offset < strlen($input); $offset += self::INFLATE_SLICE) {
+            // inflate_add warns on corrupt data before returning false
+            $inflated = @inflate_add($this->inflator, substr($input, $offset, self::INFLATE_SLICE));
+
+            if (false === $inflated) {
+                return $this->newCloseFrame(Frame::CLOSE_BAD_PAYLOAD, 'Ratchet detected an invalid compressed payload');
+            }
+
+            $payload .= $inflated;
+
+            if (strlen($payload) > $limit) {
+                return $this->newCloseFrame(Frame::CLOSE_TOO_BIG, 'Maximum message size exceeded');
+            }
+        }
+
+        return new Frame($payload, $frame->isFinal(), $frame->getOpcode());
     }
 
     private function deflateFrame(FrameInterface $frame): FrameInterface
