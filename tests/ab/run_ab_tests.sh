@@ -1,9 +1,13 @@
-set -x
+set -ex
 cd tests/ab
+
+# PYPY_GC_NURSERY keeps wstest from running out of memory on CPUs with a large cache
+# https://github.com/crossbario/autobahn-testsuite/issues/171
 
 if [ "$ABTEST" = "client" ]; then
   docker run --rm \
       -d \
+      -e PYPY_GC_NURSERY=4MB \
       -v ${PWD}:/config \
       -v ${PWD}/reports:/reports \
       -p 9002:9002 \
@@ -37,6 +41,7 @@ if [ "$ABTEST" = "server" ]; then
 
   docker run --rm \
       -i \
+      -e PYPY_GC_NURSERY=4MB \
       -v ${PWD}:/config \
       -v ${PWD}/reports:/reports \
       --name fuzzingclient \
